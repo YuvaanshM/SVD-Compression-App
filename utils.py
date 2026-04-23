@@ -5,7 +5,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 from matplotlib import patches
@@ -21,6 +21,20 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 USER_DEFAULT_IMAGE = PACKAGE_DIR / "user_default.png"
 
 _MAX_INPUT_SIDE = 512
+_ALLOWED_IMAGE_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".webp",
+}
+
+
+def _is_allowed_image_path(path: str) -> bool:
+    return Path(path).suffix.lower() in _ALLOWED_IMAGE_EXTENSIONS
 
 
 # ── file dialogs (subprocess only — no tkinter on macOS) ─────────────────────
@@ -51,7 +65,6 @@ def _ask_open_tkinter() -> str:
         title="Choose an image",
         filetypes=[
             ("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.tif *.tiff *.webp"),
-            ("All files", "*.*"),
         ],
     )
     root.destroy()
@@ -78,14 +91,19 @@ def _ask_save_tkinter() -> str:
 
 
 def ask_open_image() -> str:
+    path = ""
     if sys.platform == "darwin":
-        return _osascript(
+        path = _osascript(
             "try\n"
-            "  set f to choose file with prompt \"Choose an image\"\n"
+            "  set f to choose file of type {\"public.image\"} with prompt \"Choose an image\"\n"
             "  return POSIX path of f\n"
             "on error\n  return \"\"\nend try"
         )
-    return _ask_open_tkinter()
+    else:
+        path = _ask_open_tkinter()
+    if not path or not _is_allowed_image_path(path):
+        return ""
+    return path
 
 
 def ask_save_image() -> str:
@@ -152,41 +170,88 @@ def clip_for_display(arr: np.ndarray) -> np.ndarray:
 # We bridge via a queue.Queue + a matplotlib timer that drains it on the main thread.
 
 def run_interactive_viewer(A: np.ndarray, use_rgb: bool) -> None:
+    rank = svd.max_rank(A)
     state: Dict[str, Any] = {
         "A": A,
         "svd_data": None,
         "is_rgb": use_rgb,
-        "k_max": min(100, svd.max_rank(A)),
-        "k_span": max(0, min(100, svd.max_rank(A)) - 1),
+        "k_max": rank,
+        "k_span": max(0, rank - 1),
         "busy": False,
     }
 
     ui_queue: queue.Queue = queue.Queue()
 
     # ── figure layout ────────────────────────────────────────────────────────
-    fig, axes = plt.subplots(1, 2, figsize=(11, 5))
-    plt.subplots_adjust(bottom=0.26, top=0.96)
+    plt.rcParams.update(
+        {
+            "figure.facecolor": "#ececf0",
+            "axes.edgecolor": "#d0d0d8",
+            "axes.labelcolor": "#374151",
+            "text.color": "#1f2937",
+            "font.size": 10,
+        }
+    )
+    fig, axes = plt.subplots(1, 2, figsize=(11, 5.2))
+    fig.patch.set_facecolor("#ececf0")
+    plt.subplots_adjust(bottom=0.30, top=0.90, wspace=0.08)
     ax_orig, ax_cmp = axes
+    ax_orig.set_title("Original", fontsize=11, fontweight="500", pad=8)
+    ax_cmp.set_title("Compressed preview", fontsize=11, fontweight="500", pad=8)
+    fig.suptitle("SVD image compression", fontsize=13, fontweight="600", y=0.98)
 
-    prog_ax = fig.add_axes([0.12, 0.12, 0.50, 0.028])
+    prog_ax = fig.add_axes([0.12, 0.14, 0.50, 0.022])
     prog_ax.set_xlim(0, 1)
     prog_ax.set_ylim(0, 1)
     prog_ax.axis("off")
-    prog_bg   = patches.Rectangle((0, 0.15), 1, 0.7, facecolor="#e0e0e0", edgecolor="#999", linewidth=0.5)
-    prog_fill = patches.Rectangle((0, 0.15), 0, 0.7, facecolor="#4a90d9", edgecolor="none")
+    prog_bg = patches.Rectangle(
+        (0, 0.1), 1, 0.8, facecolor="#d8dce3", edgecolor="none", linewidth=0
+    )
+    prog_fill = patches.Rectangle(
+        (0, 0.1), 0, 0.8, facecolor="#3b82f6", edgecolor="none", linewidth=0
+    )
     prog_ax.add_patch(prog_bg)
     prog_ax.add_patch(prog_fill)
 
-    slider_ax   = fig.add_axes([0.12, 0.05, 0.50, 0.04])
-    upload_ax   = fig.add_axes([0.64, 0.06, 0.10, 0.05])
-    compress_ax = fig.add_axes([0.75, 0.06, 0.11, 0.05])
-    save_ax     = fig.add_axes([0.87, 0.06, 0.10, 0.05])
-    btn_upload   = Button(upload_ax,   "Upload")
-    btn_compress = Button(compress_ax, "Compress")
-    btn_save     = Button(save_ax,     "Save")
+    slider_ax = fig.add_axes([0.12, 0.075, 0.50, 0.034])
+    slider_ax.set_facecolor("#ececf0")
+    upload_ax = fig.add_axes([0.64, 0.078, 0.10, 0.042])
+    compress_ax = fig.add_axes([0.75, 0.078, 0.11, 0.042])
+    save_ax = fig.add_axes([0.87, 0.078, 0.10, 0.042])
+    btn_upload = Button(upload_ax, "Upload", color="#f9fafb", hovercolor="#e5e7eb")
+    btn_compress = Button(compress_ax, "Compress", color="#2563eb", hovercolor="#1d4ed8")
+    btn_save = Button(save_ax, "Save", color="#f9fafb", hovercolor="#e5e7eb")
 
-    slider = Slider(slider_ax, "", 0, max(state["k_span"], 1), valinit=0, valstep=1)
-    state["slider"] = slider
+    # k = k_max − slider position: left = higher k (less compression), right = lower k (more).
+    fig.text(
+        0.115,
+        0.048,
+        "Lower Compression",
+        ha="left",
+        va="top",
+        fontsize=9,
+        color="#6b7280",
+    )
+    fig.text(
+        0.615,
+        0.048,
+        "Higher Compression",
+        ha="right",
+        va="top",
+        fontsize=9,
+        color="#6b7280",
+    )
+    k_readout = fig.text(
+        0.37,
+        0.115,
+        "",
+        ha="center",
+        va="top",
+        fontsize=9,
+        color="#374151",
+    )
+
+    slider: Optional[Slider] = None  # set in _replace_slider
 
     # ── main-thread UI helpers (safe to call from timer or button callbacks) ─
     def _set_progress(p: float) -> None:
@@ -207,19 +272,26 @@ def run_interactive_viewer(A: np.ndarray, use_rgb: bool) -> None:
         ax_orig.axis("off")
         data = clip_for_display(arr)
         if is_rgb and data.ndim == 3:
-            ax_orig.imshow(data, interpolation="nearest", aspect="equal")
+            ax_orig.imshow(data, interpolation="bilinear", aspect="equal")
         else:
             ax_orig.imshow(data, cmap="gray", vmin=0, vmax=255,
-                           interpolation="nearest", aspect="equal")
+                           interpolation="bilinear", aspect="equal")
         fig.canvas.draw_idle()
 
     def _placeholder_right() -> None:
         ax_cmp.clear()
         ax_cmp.axis("off")
-        ax_cmp.set_facecolor("#e8e8e8")
-        ax_cmp.text(0.5, 0.5, "Move the slider, then press Compress",
-                    ha="center", va="center", transform=ax_cmp.transAxes,
-                    fontsize=11, color="#555")
+        ax_cmp.set_facecolor("#e4e6eb")
+        ax_cmp.text(
+            0.5,
+            0.5,
+            "Adjust the slider, then press Compress",
+            ha="center",
+            va="center",
+            transform=ax_cmp.transAxes,
+            fontsize=11,
+            color="#4b5563",
+        )
         fig.canvas.draw_idle()
 
     def _show_image_right(arr: np.ndarray, is_rgb: bool) -> None:
@@ -227,23 +299,45 @@ def run_interactive_viewer(A: np.ndarray, use_rgb: bool) -> None:
         ax_cmp.axis("off")
         data = clip_for_display(arr)
         if is_rgb and data.ndim == 3:
-            ax_cmp.imshow(data, interpolation="nearest", aspect="equal")
+            ax_cmp.imshow(data, interpolation="bilinear", aspect="equal")
         else:
             ax_cmp.imshow(data, cmap="gray", vmin=0, vmax=255,
-                          interpolation="nearest", aspect="equal")
+                          interpolation="bilinear", aspect="equal")
+        fig.canvas.draw_idle()
+
+    def _slider_to_k() -> int:
+        span = float(max(state["k_span"], 1))
+        pos = float(np.clip(state["slider"].val, 0.0, span))
+        k = int(round(state["k_max"] - pos))
+        return int(np.clip(k, 1, state["k_max"]))
+
+    def _update_k_readout(_val: Optional[float] = None) -> None:
+        k = _slider_to_k()
+        k_readout.set_text(f"Rank k = {k} (of {state['k_max']})")
         fig.canvas.draw_idle()
 
     def _replace_slider(k_span: int) -> None:
         nonlocal slider
         slider_ax.clear()
+        slider_ax.set_facecolor("#ececf0")
         slider_ax.set_navigate(False)
-        k_span = max(k_span, 1)
-        slider = Slider(slider_ax, "", 0, k_span, valinit=0, valstep=1)
+        span = float(max(k_span, 1))
+        slider = Slider(
+            slider_ax,
+            "",
+            0.0,
+            span,
+            valinit=0.0,
+            valstep=None,
+            track_color="#dfe3e8",
+            handle_style={"facecolor": "#ffffff", "edgecolor": "#6b7280", "size": 9},
+            initcolor="none",
+        )
         state["slider"] = slider
+        slider.on_changed(_update_k_readout)
+        _update_k_readout()
 
-    def _slider_to_k() -> int:
-        pos = int(np.clip(round(state["slider"].val), 0, state["k_span"]))
-        return state["k_max"] - pos
+    _replace_slider(state["k_span"])
 
     def _reconstruct(k: int) -> np.ndarray:
         k = int(np.clip(k, 1, state["k_max"]))
@@ -297,6 +391,14 @@ def run_interactive_viewer(A: np.ndarray, use_rgb: bool) -> None:
             if not path:
                 ui_queue.put(("cancel",))
                 return
+            if not _is_allowed_image_path(path):
+                ui_queue.put(
+                    (
+                        "svd_error",
+                        "Unsupported file type. Please upload: .png, .jpg, .jpeg, .gif, .bmp, .tif, .tiff, or .webp",
+                    )
+                )
+                return
 
             ui_queue.put(("status", "Loading image…"))
             try:
@@ -315,7 +417,7 @@ def run_interactive_viewer(A: np.ndarray, use_rgb: bool) -> None:
 
             ui_queue.put(("status", "Computing SVD…"))
             new_A  = pil_to_array(pil, use_rgb)
-            k_max  = min(100, svd.max_rank(new_A))
+            k_max = svd.max_rank(new_A)
             k_span = max(0, k_max - 1)
 
             if use_rgb and new_A.ndim == 3 and new_A.shape[2] == 3:
@@ -373,12 +475,12 @@ def run_interactive_viewer(A: np.ndarray, use_rgb: bool) -> None:
                 for c in range(3):
                     out.append(svd.compute_svd(A[:, :, c]))
                     ui_queue.put(("progress", (c + 1) / 3.0))
-                k_max  = min(100, svd.max_rank(A))
+                k_max = svd.max_rank(A)
                 k_span = max(0, k_max - 1)
                 ui_queue.put(("svd_done", out, True, A, k_max, k_span))
             else:
                 U, S, Vt = svd.compute_svd(A)
-                k_max  = min(100, svd.max_rank(A))
+                k_max = svd.max_rank(A)
                 k_span = max(0, k_max - 1)
                 ui_queue.put(("progress", 1.0))
                 ui_queue.put(("svd_done", (U, S, Vt), False, A, k_max, k_span))
